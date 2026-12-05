@@ -3,8 +3,6 @@ A Psion 5MX inspired housing and firmware for the Pimoroni Badgeware series of d
 
 Currently targets the Tufty 2350.
 
-> Work in progress. Housing STLs and build/assembly instructions to follow.
-
 ## Layout
 
 | Path | Contents |
