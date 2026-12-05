@@ -1,0 +1,132 @@
+# Builds the PsionicBadger firmware for each Badgeware board: checks out
+# Pimoroni's firmware at a pinned commit, applies patches/<board>-clamshell.patch
+# and runs Pimoroni's own build script. On main, the resulting .uf2 files are
+# committed into firmware/.
+#
+# To move to newer Pimoroni firmware, change the board's `upstream_sha` below
+# (and update its patch if it no longer applies).
+
+name: Build firmware
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "patches/**"
+      - ".github/workflows/build-firmware.yml"
+  pull_request:
+    paths:
+      - "patches/**"
+      - ".github/workflows/build-firmware.yml"
+
+jobs:
+  build:
+    name: Build ${{ matrix.board }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: tufty
+            upstream_repo: pimoroni/tufty2350
+            upstream_sha: ee84772fb7f7d5424e9593029caba815c6f89c80
+          - board: badger
+            upstream_repo: pimoroni/badger2350
+            upstream_sha: 7f2fa36732eb8160ec91c8499afbb0935dff63ec
+          - board: blinky
+            upstream_repo: pimoroni/blinky2350
+            upstream_sha: aee31bd4546cbf41f1e798fbe629c0744b979a28
+
+    env:
+      CI_RELEASE_FILENAME: psionicbadger-${{ matrix.board }}
+      CI_PROJECT_ROOT: ${{ github.workspace }}/upstream
+      CI_BUILD_ROOT: ${{ github.workspace }}/build
+      CI_USE_ENV: 1
+
+    steps:
+      - name: Checkout PsionicBadger
+        uses: actions/checkout@v7
+        with:
+          path: psionicbadger
+
+      - name: Checkout Pimoroni ${{ matrix.upstream_repo }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.upstream_repo }}
+          ref: ${{ matrix.upstream_sha }}
+          path: upstream
+
+      - name: Apply clamshell patch
+        working-directory: upstream
+        run: |
+          PATCH="$GITHUB_WORKSPACE/psionicbadger/patches/${{ matrix.board }}-clamshell.patch"
+          # Some upstream files are committed with CRLF line endings; the
+          # patches are LF, so normalise the files they touch first.
+          for f in $(grep '^+++ b/' "$PATCH" | sed 's|^+++ b/||'); do
+            sed -i 's/\r$//' "$f"
+          done
+          git apply --verbose "$PATCH"
+
+      - name: Install Arm GNU Toolchain (arm-none-eabi-gcc)
+        uses: carlosperate/arm-none-eabi-gcc-action@v1
+        with:
+          release: "13.3.Rel1"
+
+      - name: Prepare tools and dependencies
+        run: |
+          mkdir -p "$CI_BUILD_ROOT"
+          source "$CI_PROJECT_ROOT/ci/micropython.sh"
+          ci_install_build_deps
+          ci_prepare_all
+          ci_python_prepare
+
+      - name: Configure
+        run: |
+          source "$CI_PROJECT_ROOT/ci/micropython.sh"
+          micropython_version
+          ci_cmake_configure
+
+      - name: Build
+        working-directory: build
+        run: |
+          source "$CI_PROJECT_ROOT/ci/micropython.sh"
+          ci_cmake_build
+          ls -l "$CI_RELEASE_FILENAME"*.uf2
+
+      - name: Upload .uf2 files
+        uses: actions/upload-artifact@v7
+        with:
+          name: psionicbadger-${{ matrix.board }}
+          path: |
+            build/psionicbadger-${{ matrix.board }}.uf2
+            build/psionicbadger-${{ matrix.board }}-with-filesystem.uf2
+          if-no-files-found: error
+
+  commit:
+    name: Commit .uf2 files to firmware/
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: psionicbadger-*
+          path: firmware
+          merge-multiple: true
+
+      - name: Commit if changed
+        run: |
+          ls -l firmware
+          git add firmware/*.uf2
+          if git diff --cached --quiet; then
+            echo "No changes to the .uf2 files."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898732+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Rebuild firmware .uf2 files (${GITHUB_SHA::7})"
+          git push

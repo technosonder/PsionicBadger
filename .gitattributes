@@ -1,0 +1,4 @@
+# Patches must keep LF endings or git apply fails on Linux CI
+*.patch text eol=lf
+*.yml   text eol=lf
+*.uf2   binary

@@ -1,0 +1,378 @@
+diff --git a/board/pimoroni_badger2350.h b/board/pimoroni_badger2350.h
+index b4e925b..bbe43cb 100644
+--- a/board/pimoroni_badger2350.h
++++ b/board/pimoroni_badger2350.h
+@@ -54,6 +54,29 @@
+ #define BW_SWITCH_INT    (15) // Pull up, active low
+ #define BW_SWITCH_MASK   ((1 << BW_SWITCH_A) | (1 << BW_SWITCH_B) | (1 << BW_SWITCH_C) | (1 << BW_SWITCH_UP) | (1 << BW_SWITCH_DOWN))
+ 
++// Clamshell housing: the board is mounted upside down, so rotate the display
++// 180 degrees (in software, as the framebuffer is packed for the e-paper).
++// Set to 0 for the stock orientation.
++#define BW_DISPLAY_ROTATE_180 (1)
++
++// Upside-down mounting also swaps the buttons as the user sees them: the
++// physical C button is now on the left, DOWN is now at the top. These map each
++// logical button (what apps see as BUTTON_A etc.) to the physical pin to read.
++// B stays in the middle, so it is unchanged.
++#define BW_BUTTONS_ROTATED (1)
++#if BW_BUTTONS_ROTATED
++#define BW_BTN_A_PIN     BW_SWITCH_C
++#define BW_BTN_C_PIN     BW_SWITCH_A
++#define BW_BTN_UP_PIN    BW_SWITCH_DOWN
++#define BW_BTN_DOWN_PIN  BW_SWITCH_UP
++#else
++#define BW_BTN_A_PIN     BW_SWITCH_A
++#define BW_BTN_C_PIN     BW_SWITCH_C
++#define BW_BTN_UP_PIN    BW_SWITCH_UP
++#define BW_BTN_DOWN_PIN  BW_SWITCH_DOWN
++#endif
++#define BW_BTN_B_PIN     BW_SWITCH_B
++
+ // 250 MHz - Working, but not tested on enough boards to fully verify.
+ // ./build/micropython/lib/pico-sdk/src/rp2_common/hardware_clocks/scripts/vcocalc.py --cmake 250
+ #define PLL_SYS_REFDIV   (1)
+diff --git a/firmware/apps/menu/__init__.py b/firmware/apps/menu/__init__.py
+index 0b1b707..93a4042 100644
+--- a/firmware/apps/menu/__init__.py
++++ b/firmware/apps/menu/__init__.py
+@@ -54,7 +54,9 @@ def update():
+     if changed:
+         State.modify("menu", state)
+ 
+-    if badge.pressed(BUTTON_B):
++    # Launch on a short tap released, not on press: closing the clamshell
++    # lid holds B down and must not launch whatever is highlighted.
++    if badge.b_tapped():
+         state["running"] = f"/system/apps/{apps.active.path}"
+         State.modify("menu", state)
+         # Reset into the newly running app
+diff --git a/modules/c/input/input.cpp b/modules/c/input/input.cpp
+index 6b895e2..763e4a7 100644
+--- a/modules/c/input/input.cpp
++++ b/modules/c/input/input.cpp
+@@ -96,19 +96,20 @@ extern "C" {
+     static bool got_wakeup_switches = false;
+     if(!got_wakeup_switches) {
+       uint32_t user_sw = powman_get_user_switches();
+-      if(user_sw & (1 << BW_SWITCH_A))    buttons |= BUTTON_A;
+-      if(user_sw & (1 << BW_SWITCH_B))    buttons |= BUTTON_B;
+-      if(user_sw & (1 << BW_SWITCH_C))    buttons |= BUTTON_C;
+-      if(user_sw & (1 << BW_SWITCH_UP))   buttons |= BUTTON_UP;
+-      if(user_sw & (1 << BW_SWITCH_DOWN)) buttons |= BUTTON_DOWN;
++      // BW_BTN_*_PIN: logical-to-physical map, see board header
++      if(user_sw & (1 << BW_BTN_A_PIN))    buttons |= BUTTON_A;
++      if(user_sw & (1 << BW_BTN_B_PIN))    buttons |= BUTTON_B;
++      if(user_sw & (1 << BW_BTN_C_PIN))    buttons |= BUTTON_C;
++      if(user_sw & (1 << BW_BTN_UP_PIN))   buttons |= BUTTON_UP;
++      if(user_sw & (1 << BW_BTN_DOWN_PIN)) buttons |= BUTTON_DOWN;
+       got_wakeup_switches = true;
+     }
+ 
+-    buttons |= gpio_get(BW_SWITCH_A)    ? 0 : BUTTON_A;
+-    buttons |= gpio_get(BW_SWITCH_B)    ? 0 : BUTTON_B;
+-    buttons |= gpio_get(BW_SWITCH_C)    ? 0 : BUTTON_C;
+-    buttons |= gpio_get(BW_SWITCH_UP)   ? 0 : BUTTON_UP;
+-    buttons |= gpio_get(BW_SWITCH_DOWN) ? 0 : BUTTON_DOWN;
++    buttons |= gpio_get(BW_BTN_A_PIN)    ? 0 : BUTTON_A;
++    buttons |= gpio_get(BW_BTN_B_PIN)    ? 0 : BUTTON_B;
++    buttons |= gpio_get(BW_BTN_C_PIN)    ? 0 : BUTTON_C;
++    buttons |= gpio_get(BW_BTN_UP_PIN)   ? 0 : BUTTON_UP;
++    buttons |= gpio_get(BW_BTN_DOWN_PIN) ? 0 : BUTTON_DOWN;
+     buttons |= gpio_get(BW_SWITCH_HOME) ? 0 : BUTTON_HOME;
+ 
+     badgeware_changed_buttons = buttons ^ badgeware_buttons;
+diff --git a/modules/c/powman/bindings.c b/modules/c/powman/bindings.c
+index 303a75f..3491ca8 100644
+--- a/modules/c/powman/bindings.c
++++ b/modules/c/powman/bindings.c
+@@ -24,6 +24,7 @@ enum {
+     WAKE_USER_SW,       // User-switch on reverse of board
+     WAKE_VBUS_DETECT,   // USB VBUS
+     WAKE_RTC,           // Onboard RTC alarm interrupt
++    WAKE_LID_OPEN,      // B released after sleep_until_lid_open()
+     WAKE_ALARM = 0xf0,  // Internal timer timeout
+     WAKE_RESET = 0xf1,  // Chip reset low
+     WAKE_WATCHDOG = 0xf2, // Watchdog reboot
+@@ -56,18 +57,20 @@ mp_obj_t _sleep_get_wake_reason(void) {
+     if(powman_wake_reset())              return MP_ROM_INT(WAKE_RESET);
+     if(wake_reason & POWMAN_WAKE_PWRUP0) return MP_ROM_INT(WAKE_VBUS_DETECT);
+     if(wake_reason & POWMAN_WAKE_PWRUP1) return MP_ROM_INT(WAKE_RTC);
+-    if(wake_reason & POWMAN_WAKE_PWRUP2) return MP_ROM_INT(WAKE_USER_SW);
++    // PWRUP2 is only armed by powman_off_until_lid_open()
++    if(wake_reason & POWMAN_WAKE_PWRUP2) return MP_ROM_INT(WAKE_LID_OPEN);
+     if(wake_reason & POWMAN_WAKE_PWRUP3) {
+         uint32_t user_sw = powman_get_user_switches();
+         // One of the buttons has been pressed? figure out which...
+         // Note this is a first input wins scenario, if the user wants more
+         // specific information about *which* buttons were pressed at startup
+         // (ie: if there are multiple) they should call get_wake_buttons.
+-        if(user_sw & (1 << BW_SWITCH_A))    return MP_ROM_INT(WAKE_BUTTON_A);
+-        if(user_sw & (1 << BW_SWITCH_B))    return MP_ROM_INT(WAKE_BUTTON_B);
+-        if(user_sw & (1 << BW_SWITCH_C))    return MP_ROM_INT(WAKE_BUTTON_C);
+-        if(user_sw & (1 << BW_SWITCH_UP))   return MP_ROM_INT(WAKE_BUTTON_UP);
+-        if(user_sw & (1 << BW_SWITCH_DOWN)) return MP_ROM_INT(WAKE_BUTTON_DOWN);
++        // BW_BTN_*_PIN: logical-to-physical map, see board header
++        if(user_sw & (1 << BW_BTN_A_PIN))    return MP_ROM_INT(WAKE_BUTTON_A);
++        if(user_sw & (1 << BW_BTN_B_PIN))    return MP_ROM_INT(WAKE_BUTTON_B);
++        if(user_sw & (1 << BW_BTN_C_PIN))    return MP_ROM_INT(WAKE_BUTTON_C);
++        if(user_sw & (1 << BW_BTN_UP_PIN))   return MP_ROM_INT(WAKE_BUTTON_UP);
++        if(user_sw & (1 << BW_BTN_DOWN_PIN)) return MP_ROM_INT(WAKE_BUTTON_DOWN);
+         return MP_ROM_INT(WAKE_UNKNOWN);
+     };
+     if(wake_reason & POWMAN_WAKE_ALARM)  return MP_ROM_INT(WAKE_ALARM);
+@@ -79,11 +82,13 @@ mp_obj_t _sleep_get_wake_buttons(void) {
+     uint32_t user_sw = powman_get_user_switches();
+     mp_obj_t tuple_items[5];
+     int i = 0;
+-    if(user_sw & (1 << BW_SWITCH_A)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_A));i++;}
+-    if(user_sw & (1 << BW_SWITCH_B)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_B));i++;}
+-    if(user_sw & (1 << BW_SWITCH_C)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_C));i++;}
+-    if(user_sw & (1 << BW_SWITCH_UP)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_UP));i++;}
+-    if(user_sw & (1 << BW_SWITCH_DOWN)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_DOWN));i++;}
++    // Test the logical button's physical pin, but return the Pin object that
++    // the BUTTON_* constant refers to, so pressed_to_wake(BUTTON_A) matches.
++    if(user_sw & (1 << BW_BTN_A_PIN)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_A));i++;}
++    if(user_sw & (1 << BW_BTN_B_PIN)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_B));i++;}
++    if(user_sw & (1 << BW_BTN_C_PIN)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_C));i++;}
++    if(user_sw & (1 << BW_BTN_UP_PIN)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_UP));i++;}
++    if(user_sw & (1 << BW_BTN_DOWN_PIN)) {tuple_items[i] = machine_pin_find(mp_obj_new_int(BW_SWITCH_DOWN));i++;}
+     return mp_obj_new_tuple(i, tuple_items);
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_0(_sleep_get_wake_buttons_obj, _sleep_get_wake_buttons);
+@@ -145,6 +150,23 @@ mp_obj_t _sleep_sleep(size_t n_args, const mp_obj_t *args) {
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(_sleep_sleep_obj, 0, 1, _sleep_sleep);
+ 
++/*! \brief Sleep until B is released (clamshell lid opened)
++ *
++ * \param timeout optional, wake after this many seconds even if B is still held
++ * \return False if B was not held, so there was nothing to wait for.
++ *         Does not return otherwise: the badge resets on wake.
++ */
++mp_obj_t _sleep_until_lid_open(size_t n_args, const mp_obj_t *args) {
++    uint64_t timeout_ms = 0;
++    if (n_args == 1 && args[0] != mp_const_none) {
++        timeout_ms = (uint64_t)(mp_obj_get_float(args[0]) * 1000);
++    }
++    int err = powman_off_until_lid_open(timeout_ms);
++    (void)err;
++    return mp_const_false;
++}
++static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(_sleep_until_lid_open_obj, 0, 1, _sleep_until_lid_open);
++
+ /*! \brief Send system to dormant until the specified time, note for RP2040 the RTC must be driven by an external clock
+  *
+  * \param ts The time to wake up
+@@ -207,6 +229,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(_reset_into_msc_obj, _reset_into_msc);
+ static const mp_map_elem_t sleep_globals_table[] = {
+     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_powman) },
+     { MP_ROM_QSTR(MP_QSTR_sleep), MP_ROM_PTR(&_sleep_sleep_obj) },
++    { MP_ROM_QSTR(MP_QSTR_sleep_until_lid_open), MP_ROM_PTR(&_sleep_until_lid_open_obj) },
+     { MP_ROM_QSTR(MP_QSTR_goto_dormant_until), MP_ROM_PTR(&_sleep_goto_dormant_until_obj) },
+     { MP_ROM_QSTR(MP_QSTR_goto_dormant_for), MP_ROM_PTR(&_sleep_goto_dormant_for_obj) },
+     { MP_ROM_QSTR(MP_QSTR_get_wake_reason), MP_ROM_PTR(&_sleep_get_wake_reason_obj) },
+@@ -224,6 +247,7 @@ static const mp_map_elem_t sleep_globals_table[] = {
+     { MP_ROM_QSTR(MP_QSTR_WAKE_USER_SW),  MP_ROM_INT(WAKE_USER_SW)  },
+     { MP_ROM_QSTR(MP_QSTR_WAKE_VBUS_DETECT),  MP_ROM_INT(WAKE_VBUS_DETECT)  },
+     { MP_ROM_QSTR(MP_QSTR_WAKE_RTC),      MP_ROM_INT(WAKE_RTC)      },
++    { MP_ROM_QSTR(MP_QSTR_WAKE_LID_OPEN), MP_ROM_INT(WAKE_LID_OPEN) },
+     { MP_ROM_QSTR(MP_QSTR_WAKE_ALARM),    MP_ROM_INT(WAKE_ALARM)    },
+     { MP_ROM_QSTR(MP_QSTR_WAKE_RESET),    MP_ROM_INT(WAKE_RESET)    },
+     { MP_ROM_QSTR(MP_QSTR_WAKE_WATCHDOG), MP_ROM_INT(WAKE_WATCHDOG) },
+diff --git a/modules/c/powman/powman.c b/modules/c/powman/powman.c
+index 107d1c0..b578741 100644
+--- a/modules/c/powman/powman.c
++++ b/modules/c/powman/powman.c
+@@ -301,6 +301,59 @@ int powman_off_until_gpio_high(int gpio, bool edge, bool high, uint64_t timeout_
+     }
+ }
+ 
++// Clamshell case: closing the lid holds B down. Power off until B is
++// released (the lid opens), or until timeout_ms if it is non-zero.
++//
++// The stock sleep cannot do this: it wakes on BW_SWITCH_INT going low, but a
++// held B keeps INT low, so powman_setup_gpio_wakeup() times out and the button
++// wake is never armed.
++//
++// Returns only on failure: -1 if B is not held (no release edge will come),
++// or the error from powman_off().
++int powman_off_until_lid_open(uint64_t timeout_ms) {
++    powman_init();
++
++    // B needs its pull-up so that "released" reads high. Do not use
++    // powman_setup_gpio_wakeup() here: with high=true it sets a pull-DOWN.
++    gpio_init(BW_SWITCH_B);
++    gpio_set_dir(BW_SWITCH_B, GPIO_IN);
++    gpio_set_input_enabled(BW_SWITCH_B, true);
++    gpio_set_pulls(BW_SWITCH_B, true, false);
++    busy_wait_ms(20); // let the pin settle / debounce
++
++    if (gpio_get(BW_SWITCH_B)) {
++        return -1;
++    }
++
++    // B holds INT low through the button for as long as the lid is shut. INT
++    // is not used as a wake source here, so drop its internal pull-up to stop
++    // it sinking current through B all night.
++    gpio_disable_pulls(BW_SWITCH_INT);
++
++    // Keep the RTC alarm wake, as the stock sleep does.
++    powman_setup_gpio_wakeup(POWMAN_WAKE_PWRUP1_CH, BW_RTC_ALARM, true, false, 1000);
++
++    // Wake on B's rising edge (released = lid open).
++    powman_enable_gpio_wakeup(POWMAN_WAKE_PWRUP2_CH, BW_SWITCH_B, true, true);
++
++    if (timeout_ms > 0) {
++        powman_enable_alarm_wakeup_at_ms(powman_timer_get_ms() + timeout_ms);
++    }
++
++    // If the lid opened while we were arming, the edge may already have been
++    // missed. Back out rather than sleep with nothing to wake us.
++    if (gpio_get(BW_SWITCH_B)) {
++        powman_disable_gpio_wakeup(POWMAN_WAKE_PWRUP2_CH);
++        if (timeout_ms > 0) {
++            powman_disable_alarm_wakeup();
++        }
++        gpio_set_pulls(BW_SWITCH_INT, true, false);
++        return -1;
++    }
++
++    return powman_off();
++}
++
+ // Power off until an absolute time
+ int powman_off_until_time(uint64_t absolute_time_ms) {
+     powman_init();
+diff --git a/modules/c/powman/powman.h b/modules/c/powman/powman.h
+index d200995..2cef232 100644
+--- a/modules/c/powman/powman.h
++++ b/modules/c/powman/powman.h
+@@ -33,7 +33,7 @@
+ 
+ #define POWMAN_WAKE_PWRUP0_CH 0  // WAKE_VBUS_DETECT
+ #define POWMAN_WAKE_PWRUP1_CH 1  // WAKE_RTC
+-#define POWMAN_WAKE_PWRUP2_CH 2  // WAKE_USER_SW
++#define POWMAN_WAKE_PWRUP2_CH 2  // WAKE_LID_OPEN (B released; stock firmware never arms this channel)
+ #define POWMAN_WAKE_PWRUP3_CH 3  // One of the user buttons
+ 
+ #define POWMAN_WAKE_RESET  0b00000001
+@@ -48,6 +48,7 @@
+ int powman_off_until_gpio_high(int gpio, bool edge, bool high, uint64_t timeout_ms);
+ int powman_off_until_time(uint64_t absolute_time_ms);
+ int powman_off_for_ms(uint64_t duration_ms);
++int powman_off_until_lid_open(uint64_t timeout_ms);
+ uint8_t powman_get_wake_reason(void);
+ uint32_t powman_get_user_switches(void);
+ bool powman_wake_reset(void);
+diff --git a/modules/c/ssd1680/ssd1680.cpp b/modules/c/ssd1680/ssd1680.cpp
+index 9e52ecc..59d4a2b 100644
+--- a/modules/c/ssd1680/ssd1680.cpp
++++ b/modules/c/ssd1680/ssd1680.cpp
+@@ -14,6 +14,20 @@ namespace pimoroni {
+   constexpr int WIDTH = 264;
+   constexpr int HEIGHT = 176;
+ 
++#ifndef BW_DISPLAY_ROTATE_180
++#error "BW_DISPLAY_ROTATE_180 not defined: board header not included"
++#endif
++
++  // Framebuffer pixel that ends up at panel position (x, y). With the board
++  // mounted upside down (BW_DISPLAY_ROTATE_180), read from the opposite corner.
++  static inline uint32_t fb_pixel(const uint32_t *fb, int x, int y) {
++#if BW_DISPLAY_ROTATE_180
++    return fb[(WIDTH - 1 - x) + (HEIGHT - 1 - y) * WIDTH];
++#else
++    return fb[x + y * WIDTH];
++#endif
++  }
++
+   uint32_t __attribute__((section(".uninitialized_data"))) __attribute__((aligned (4))) framebuffer[WIDTH * HEIGHT];
+ 
+   uint8_t __attribute__((section(".uninitialized_data"))) backbuffer[(WIDTH * HEIGHT) / 8];
+@@ -213,7 +227,7 @@ namespace pimoroni {
+     for(auto y = 0; y < HEIGHT; y++) {
+       for(auto x = 0; x < WIDTH; x++) {
+         uint bo_d = 7 - (y & 0b111);
+-        uint32_t fb_src = framebuffer[x + y * WIDTH];
++        uint32_t fb_src = fb_pixel(framebuffer, x, y);
+         uint8_t src = ((fb_src & 0x00ff0000) >> 16) | ((fb_src & 0x0000ff00) >> 8) | ((fb_src & 0x000000ff));
+         src = ~(src >> 7) & 0b1;
+         backbuffer[(y + x * HEIGHT) / 8] |= (src << bo_d);
+@@ -229,7 +243,7 @@ namespace pimoroni {
+     for(auto y = 0; y < HEIGHT; y++) {
+       for(auto x = 0; x < WIDTH; x++) {
+         uint bo_d = 7 - (y & 0b111);
+-        uint32_t fb_src = framebuffer[x + y * WIDTH];
++        uint32_t fb_src = fb_pixel(framebuffer, x, y);
+         uint8_t src = ((fb_src & 0x00ff0000) >> 16) | ((fb_src & 0x0000ff00) >> 8) | ((fb_src & 0x000000ff));
+         src = ~(src >> 6) & 0b1;
+         backbuffer[(y + x * HEIGHT) / 8] |= (src << bo_d);
+diff --git a/modules/common/badgeware/badge.py b/modules/common/badgeware/badge.py
+index 4853782..ef8c773 100644
+--- a/modules/common/badgeware/badge.py
++++ b/modules/common/badgeware/badge.py
+@@ -73,6 +73,12 @@ class Badge():
+         # track first display update, for badger
+         self.first_update = True
+ 
++        # clamshell lid: long-press B to sleep (see _check_lid)
++        self.lid_sleep_enabled = True
++        self.lid_sleep_ms = 1500
++        self._b_down_since = None
++        self._b_tapped = False
++
+         self._case_light_values = [
+             0, 0, 0, 0
+         ]
+@@ -96,6 +102,50 @@ class Badge():
+ 
+     def poll(self):
+         _input.poll()
++        self._check_lid()
++
++    # Clamshell case: closing the lid holds B down. Holding B for
++    # lid_sleep_ms puts the badge to sleep until B is released (lid opened).
++    # Any app that legitimately holds B for that long will also trigger it,
++    # so set lid_sleep_enabled = False in such an app.
++    def _check_lid(self):
++        self._b_tapped = False
++        if BUTTON_B in _input.held:
++            if self._b_down_since is None:
++                self._b_down_since = _input.ticks
++            elif self.lid_sleep_enabled and _input.ticks - self._b_down_since >= self.lid_sleep_ms:
++                self.sleep_until_lid_open()
++        else:
++            if self._b_down_since is not None:
++                self._b_tapped = _input.ticks - self._b_down_since < self.lid_sleep_ms
++            self._b_down_since = None
++
++    def b_tapped(self):
++        # True on the frame B is released after a press shorter than
++        # lid_sleep_ms. Use this instead of pressed(BUTTON_B) for actions
++        # that closing the lid must not trigger (e.g. the menu's "launch").
++        return self._b_tapped
++
++    def sleep_until_lid_open(self, timeout=None):
++        # Blank the screen and lights, so nothing shows if power is slow to drop.
++        self.caselights(0)
++        # screen may not exist yet if this fires during boot (e.g. the RTC
++        # woke the badge with the lid still shut).
++        if MODEL == "badger":
++            # e-paper keeps its image unpowered: don't blank it, but don't
++            # cut power in the middle of a refresh either.
++            while display.busy():
++                pass
++        elif getattr(builtins, "screen", None) is not None:
++            screen.pen = color.black
++            screen.clear()
++            display.update()
++        # Only returns if B was released before we got to sleep.
++        powman.sleep_until_lid_open(timeout)
++        self._b_down_since = None
++
++    def woken_by_lid(self):
++        return powman.get_wake_reason() == getattr(powman, "WAKE_LID_OPEN", -1)
+ 
+     @property
+     def resolution(self):
