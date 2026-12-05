@@ -73,11 +73,7 @@ Follow [Installing the firmware](#installing-the-firmware) with Pimoroni's stand
 
 ## For developers
 
-The firmware is Pimoroni's Badgeware firmware with a patch applied for each board. The patches are in [`patches/`](patches/):
-
-- `tufty-clamshell.patch`: against [pimoroni/tufty2350](https://github.com/pimoroni/tufty2350) at `ee84772`
-- `badger-clamshell.patch`: against [pimoroni/badger2350](https://github.com/pimoroni/badger2350) at `7f2fa36`
-- `blinky-clamshell.patch`: against [pimoroni/blinky2350](https://github.com/pimoroni/blinky2350) at `aee31bd`
+The firmware is Pimoroni's Badgeware firmware ([Tufty](https://github.com/pimoroni/tufty2350), [Badger](https://github.com/pimoroni/badger2350), [Blinky](https://github.com/pimoroni/blinky2350)) with a patch applied for each board. The patches are in [`patches/`](patches/), named `<board>-clamshell.patch`. The Pimoroni release each board is built from is pinned in [`patches/upstream.json`](patches/upstream.json).
 
 Each patch has switches in the board header (`board/pimoroni_<board>2350.h`):
 
@@ -92,7 +88,12 @@ Apps can use these additions:
 - `badge.woken_by_lid()` reports whether opening the lid woke the badge.
 - `badge.lid_sleep_enabled` and `badge.lid_sleep_ms` turn hold-to-sleep off or change how long B must be held.
 
-The [Build firmware](.github/workflows/build-firmware.yml) GitHub Actions workflow builds all six `.uf2` files. For each board it checks out Pimoroni's firmware at the pinned commit, applies the board's patch and runs Pimoroni's build script. When a patch changes on `main`, the workflow rebuilds the files and commits them to `firmware/`. You can also run it by hand from the Actions tab. To move to newer Pimoroni firmware, update the `upstream_sha` values in the workflow, and update any patch that no longer applies.
+Two GitHub Actions workflows keep the `.uf2` files up to date:
+
+- [Build firmware](.github/workflows/build-firmware.yml) builds the `.uf2` files. For each board it checks out Pimoroni's firmware at the pinned release, applies the board's patch and runs Pimoroni's build script. When a patch or `upstream.json` changes on `main`, it rebuilds the files and commits them to `firmware/`. You can also run it by hand from the Actions tab.
+- [Check for new Pimoroni releases](.github/workflows/check-upstream.yml) runs daily. When Pimoroni publishes a new stable release for a board (previews are ignored), it tries that board's patch against it:
+  - If the patch applies, it opens a pull request that updates `upstream.json`, and the new `.uf2` files are built and added to that pull request. Flash and test them before merging. Merging publishes them to `firmware/`.
+  - If the patch doesn't apply, it opens an issue saying which files need updating.
 
 ## Licence
 

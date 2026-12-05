@@ -1,0 +1,17 @@
+{
+  "tufty": {
+    "repo": "pimoroni/tufty2350",
+    "tag": "v3.1.1",
+    "sha": "ee84772fb7f7d5424e9593029caba815c6f89c80"
+  },
+  "badger": {
+    "repo": "pimoroni/badger2350",
+    "tag": "v3.1.1",
+    "sha": "7f2fa36732eb8160ec91c8499afbb0935dff63ec"
+  },
+  "blinky": {
+    "repo": "pimoroni/blinky2350",
+    "tag": "v3.1.1",
+    "sha": "aee31bd4546cbf41f1e798fbe629c0744b979a28"
+  }
+}

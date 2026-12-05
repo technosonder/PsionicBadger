@@ -1,15 +1,21 @@
 # Builds the PsionicBadger firmware for each Badgeware board: checks out
-# Pimoroni's firmware at a pinned commit, applies patches/<board>-clamshell.patch
-# and runs Pimoroni's own build script. On main, the resulting .uf2 files are
-# committed into firmware/.
+# Pimoroni's firmware at the commit pinned in patches/upstream.json, applies
+# patches/<board>-clamshell.patch and runs Pimoroni's own build script. On main
+# (and on upstream-update/* branches opened by check-upstream.yml), the
+# resulting .uf2 files are committed into firmware/.
 #
-# To move to newer Pimoroni firmware, change the board's `upstream_sha` below
-# (and update its patch if it no longer applies).
+# To move to newer Pimoroni firmware, change the board's tag and sha in
+# patches/upstream.json (and update its patch if it no longer applies).
+# check-upstream.yml does this automatically for new Pimoroni releases.
 
 name: Build firmware
 
 on:
   workflow_dispatch:
+    inputs:
+      boards:
+        description: "Boards to build: all, or a comma-separated list (tufty,badger,blinky)"
+        default: all
   push:
     paths:
       - "patches/**"
@@ -20,22 +26,30 @@ on:
       - ".github/workflows/build-firmware.yml"
 
 jobs:
+  setup:
+    name: Pick boards
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: matrix
+        env:
+          BOARDS: ${{ inputs.boards || 'all' }}
+        run: |
+          matrix=$(jq -c --arg b "$BOARDS" '{include: [to_entries[] | . as $e
+            | select($b == "all" or ($b | split(",") | any(. == $e.key)))
+            | {board: .key, upstream_repo: .value.repo, upstream_sha: .value.sha}]}' patches/upstream.json)
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.board }}
+    needs: setup
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - board: tufty
-            upstream_repo: pimoroni/tufty2350
-            upstream_sha: ee84772fb7f7d5424e9593029caba815c6f89c80
-          - board: badger
-            upstream_repo: pimoroni/badger2350
-            upstream_sha: 7f2fa36732eb8160ec91c8499afbb0935dff63ec
-          - board: blinky
-            upstream_repo: pimoroni/blinky2350
-            upstream_sha: aee31bd4546cbf41f1e798fbe629c0744b979a28
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
 
     env:
       CI_RELEASE_FILENAME: psionicbadger-${{ matrix.board }}
@@ -105,7 +119,9 @@ jobs:
   commit:
     name: Commit .uf2 files to firmware/
     needs: build
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/upstream-update/'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -129,4 +145,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898732+github-actions[bot]@users.noreply.github.com"
           git commit -m "Rebuild firmware .uf2 files (${GITHUB_SHA::7})"
-          git push
+          git push origin "HEAD:$GITHUB_REF_NAME"

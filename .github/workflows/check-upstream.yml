@@ -1,0 +1,156 @@
+# Checks daily for a new stable Pimoroni firmware release for each board.
+#
+# For each board whose latest stable release (pre-releases are ignored) differs
+# from the version pinned in patches/upstream.json:
+#   - if the board's patch applies to the new release, its pin is updated on a
+#     branch named upstream-update/<board>-<tag>..., the Build firmware workflow
+#     is started on that branch (it commits the new .uf2 files to it), and a
+#     pull request is opened for you to test and merge;
+#   - if the patch no longer applies, an issue is opened instead.
+# Nothing is ever committed to main by this workflow.
+
+name: Check for new Pimoroni releases
+
+on:
+  schedule:
+    - cron: "17 6 * * *" # daily, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: check-upstream
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Look for new releases and test the patches
+        id: check
+        run: |
+          set -euo pipefail
+          updated=()      # boards whose patch applies to a new release
+          summary=""      # lines for the pull request body
+          cp patches/upstream.json "$RUNNER_TEMP/upstream.json"
+
+          for board in $(jq -r 'keys_unsorted[]' patches/upstream.json); do
+            repo=$(jq -r --arg b "$board" '.[$b].repo' patches/upstream.json)
+            pinned_tag=$(jq -r --arg b "$board" '.[$b].tag' patches/upstream.json)
+
+            # "Latest" release on GitHub is the newest non-prerelease, non-draft one.
+            tag=$(gh release view -R "$repo" --json tagName -q .tagName)
+            if [ "$tag" = "$pinned_tag" ]; then
+              echo "$board: up to date ($tag)"
+              continue
+            fi
+            sha=$(gh api "repos/$repo/commits/$tag" -q .sha)
+            echo "$board: new release $tag ($sha), pinned $pinned_tag"
+
+            # Does the patch still apply?
+            src="$RUNNER_TEMP/$board"
+            git init -q "$src"
+            git -C "$src" fetch -q --depth 1 "https://github.com/$repo" "$sha"
+            git -C "$src" checkout -q FETCH_HEAD
+            patch="$PWD/patches/$board-clamshell.patch"
+            for f in $(grep '^+++ b/' "$patch" | sed 's|^+++ b/||'); do
+              [ -f "$src/$f" ] && sed -i 's/\r$//' "$src/$f"
+            done
+            if errors=$(git -C "$src" apply --check "$patch" 2>&1); then
+              echo "$board: patch applies"
+              jq --arg b "$board" --arg t "$tag" --arg s "$sha" \
+                '.[$b].tag = $t | .[$b].sha = $s' "$RUNNER_TEMP/upstream.json" > "$RUNNER_TEMP/u.json"
+              mv "$RUNNER_TEMP/u.json" "$RUNNER_TEMP/upstream.json"
+              updated+=("$board-$tag")
+              summary+="- **$board**: $pinned_tag → [$tag](https://github.com/$repo/releases/tag/$tag)"$'\n'
+            else
+              echo "$board: patch does NOT apply"
+              title="Patch for $board does not apply to Pimoroni $tag"
+              if [ -n "$(gh issue list --state all --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
+                echo "  issue already exists"
+                continue
+              fi
+              gh issue create --title "$title" --body "$(cat <<EOF
+          Pimoroni released [$repo $tag](https://github.com/$repo/releases/tag/$tag), but \`patches/$board-clamshell.patch\` no longer applies to it, so it was not built.
+
+          \`\`\`
+          $errors
+          \`\`\`
+
+          To update: apply the patch to $repo at \`$tag\` by hand, fix the rejected parts, regenerate the patch, and set the board's \`tag\` and \`sha\` in \`patches/upstream.json\` to \`$tag\` / \`$sha\`.
+
+          _Opened by the Check for new Pimoroni releases workflow._
+          EOF
+              )"
+            fi
+          done
+
+          if [ ${#updated[@]} -eq 0 ]; then
+            echo "Nothing to update."
+            exit 0
+          fi
+          branch="upstream-update/$(IFS=_; echo "${updated[*]}")"
+          boards=$(printf '%s\n' "${updated[@]}" | sed 's/-.*//' | paste -sd, -)
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "boards=$boards" >> "$GITHUB_OUTPUT"
+          { echo "summary<<SUMMARY_EOF"; printf '%s' "$summary"; echo "SUMMARY_EOF"; } >> "$GITHUB_OUTPUT"
+          cp "$RUNNER_TEMP/upstream.json" patches/upstream.json
+
+      - name: Push update branch and start the build
+        id: push
+        if: steps.check.outputs.branch != ''
+        env:
+          BRANCH: ${{ steps.check.outputs.branch }}
+          BOARDS: ${{ steps.check.outputs.boards }}
+        run: |
+          set -euo pipefail
+          # If this update was already proposed (even if the PR was closed),
+          # don't propose it again.
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            echo "Branch $BRANCH already exists; nothing to do."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898732+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -am "Update pinned Pimoroni firmware ($BOARDS)"
+          git push origin "$BRANCH"
+          # Pushes made with this token don't trigger workflows, but a manual
+          # dispatch does: build and commit the new .uf2 files on the branch.
+          gh workflow run build-firmware.yml --ref "$BRANCH" -f boards="$BOARDS"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open pull request
+        if: steps.push.outputs.pushed == 'true'
+        env:
+          BRANCH: ${{ steps.check.outputs.branch }}
+          SUMMARY: ${{ steps.check.outputs.summary }}
+        run: |
+          set -euo pipefail
+          title="Update to new Pimoroni firmware release"
+          body="$(cat <<EOF
+          Pimoroni has released new stable firmware, and the PsionicBadger patch applies cleanly to it:
+
+          $SUMMARY
+          The [Build firmware](https://github.com/$GITHUB_REPOSITORY/actions/workflows/build-firmware.yml) workflow is building the new \`.uf2\` files on this branch and will add them as a commit when it finishes.
+
+          **Before merging:** download the new \`.uf2\` files from this branch, flash them, and check the rotation, buttons and hold-B sleep. Merging updates \`firmware/\` on main.
+
+          _Opened by the Check for new Pimoroni releases workflow._
+          EOF
+          )"
+          if ! gh pr create --base main --head "$BRANCH" --title "$title" --body "$body"; then
+            # Most likely "Allow GitHub Actions to create and approve pull
+            # requests" is off in Settings > Actions > General. Fall back to an
+            # issue with a link to open the PR by hand.
+            gh issue create --title "$title ($BRANCH)" --body "$body
+
+          The workflow couldn't open the pull request itself. [Open it here](https://github.com/$GITHUB_REPOSITORY/compare/main...$BRANCH?expand=1)."
+          fi
