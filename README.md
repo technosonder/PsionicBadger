@@ -1,6 +1,6 @@
 # PsionicBadger
 
-A Psion 5MX-inspired clamshell housing for the Pimoroni Badgeware boards, with an M5Stack CardKB2 keyboard, plus modified firmware to suit it.
+A Psion 5-inspired clamshell housing for the Pimoroni Badgeware boards, with an M5Stack CardKB2 keyboard, plus modified firmware to suit it.
 
 The print files for the housing will be added to this repo soon.
 
