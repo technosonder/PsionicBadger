@@ -12,6 +12,7 @@ In the housing the board is mounted upside down, and closing the lid presses the
 - **The buttons are swapped to match.** A and C swap, and UP and DOWN swap, so each button still does what its position suggests. B is unchanged.
 - **Holding B for 1.5 seconds puts the badge to sleep.** Closing the lid holds B down, so the badge sleeps when you close it. It wakes again when you open the lid and B is released.
 - **The menu launches an app when you let go of a short B press**, rather than as soon as B goes down. This stops a closing lid from launching whatever app is highlighted.
+- **Bluetooth keyboards can pair (Tufty only).** A small `psionic_ble` module answers the Bluetooth stack's pairing prompts, which stock MicroPython leaves waiting, and can show a PIN. Apps such as [Cyberspace](apps/cyberspace/) use it to connect to Bluetooth LE keyboards.
 
 Everything else is unchanged from Pimoroni's standard firmware.
 
@@ -53,6 +54,12 @@ If the RP2350 drive doesn't appear, try another USB cable: some cables only carr
 5. Safely eject the drive. The badge restarts into the menu.
 
 For the Badgeware API and app development, see Pimoroni's docs at [badgewa.re/docs](https://badgewa.re/docs).
+
+## Apps
+
+Apps made for the PsionicBadger are in [`apps/`](apps/). Install one by copying its folder into `apps` on the badge, as described above.
+
+- [**Cyberspace**](apps/cyberspace/) (Tufty): a terminal-style client for the [cyberspace.online](https://cyberspace.online) social network. Use the badge buttons to move around and the keyboard to sign in, write entries and reply.
 
 ## Going back to standard firmware
 
