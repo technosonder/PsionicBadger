@@ -362,3 +362,163 @@ index fc09bc3..f8a44a4 100644
  
      @property
      def resolution(self):
+diff --git a/board/usermodules.cmake b/board/usermodules.cmake
+index 36e8f53..0ddff3f 100644
+--- a/board/usermodules.cmake
++++ b/board/usermodules.cmake
+@@ -36,6 +36,9 @@ include(pimoroni_i2c/micropython)
+ # Tufty display driver
+ include(modules/c/st7789/micropython)
+ 
++# PsionicBadger: Bluetooth LE pairing helper (psionic_ble)
++include(modules/c/psionic_ble/micropython)
++
+ 
+ # Sensors & Breakouts
+ include(micropython-common-breakouts)
+diff --git a/modules/c/psionic_ble/micropython.cmake b/modules/c/psionic_ble/micropython.cmake
+new file mode 100644
+index 0000000..59b50eb
+--- /dev/null
++++ b/modules/c/psionic_ble/micropython.cmake
+@@ -0,0 +1,8 @@
++# PsionicBadger: Bluetooth LE pairing helper (see psionic_ble.c)
++add_library(usermod_psionic_ble INTERFACE)
++
++target_sources(usermod_psionic_ble INTERFACE
++    ${CMAKE_CURRENT_LIST_DIR}/psionic_ble.c
++)
++
++target_link_libraries(usermod INTERFACE usermod_psionic_ble)
+diff --git a/modules/c/psionic_ble/psionic_ble.c b/modules/c/psionic_ble/psionic_ble.c
+new file mode 100644
+index 0000000..b0235c5
+--- /dev/null
++++ b/modules/c/psionic_ble/psionic_ble.c
+@@ -0,0 +1,126 @@
++// psionic_ble: Bluetooth LE pairing helper for the PsionicBadger firmware.
++//
++// MicroPython's BTstack binding on rp2 doesn't handle the security
++// manager's prompts: BTstack asks the application to confirm "Just Works"
++// pairing (and to show a passkey) and then waits, so pairing with a
++// keyboard stalls until the keyboard gives up. This module answers those
++// prompts and lets Python start pairing and see whether the link is
++// encrypted:
++//
++//   import psionic_ble
++//   psionic_ble.setup()        # once, after bluetooth.BLE().active(True)
++//   psionic_ble.pair(conn)     # start pairing on a connection
++//   psionic_ble.encrypted(conn)  -> bool
++//   psionic_ble.passkey()      -> int to show the user, or None
++//   psionic_ble.result()       -> (status, reason) of the last pairing, or None
++//
++// The passkey is for keyboards that ask for a PIN: the user types it on the
++// keyboard and presses Enter. Pairing keys are kept in RAM only.
++
++#include "py/runtime.h"
++
++#if MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_BTSTACK
++
++#include "lib/btstack/src/btstack.h"
++
++static btstack_packet_callback_registration_t sm_callback;
++static bool registered = false;
++static volatile int32_t display_passkey = -1;
++static volatile int16_t last_status = -1;
++static volatile uint8_t last_reason = 0;
++
++static void sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
++    (void)channel;
++    (void)size;
++    if (packet_type != HCI_EVENT_PACKET) {
++        return;
++    }
++    switch (hci_event_packet_get_type(packet)) {
++        case SM_EVENT_JUST_WORKS_REQUEST:
++            sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
++            break;
++        case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
++            // nothing to compare on a keyboard: accept, as for Just Works
++            sm_numeric_comparison_confirm(sm_event_numeric_comparison_request_get_handle(packet));
++            break;
++        case SM_EVENT_PASSKEY_DISPLAY_NUMBER:
++            display_passkey = (int32_t)sm_event_passkey_display_number_get_passkey(packet);
++            break;
++        case SM_EVENT_PASSKEY_DISPLAY_CANCEL:
++            display_passkey = -1;
++            break;
++        case SM_EVENT_PAIRING_COMPLETE:
++            last_status = sm_event_pairing_complete_get_status(packet);
++            last_reason = sm_event_pairing_complete_get_reason(packet);
++            display_passkey = -1;
++            break;
++        default:
++            break;
++    }
++}
++
++// setup(bond=True): register the prompt handler, request bonding and say
++// the badge can display a passkey (so PIN keyboards can pair).
++static mp_obj_t psionic_ble_setup(size_t n_args, const mp_obj_t *args) {
++    bool bond = n_args < 1 || mp_obj_is_true(args[0]);
++    if (!registered) {
++        sm_callback.callback = &sm_packet_handler;
++        sm_add_event_handler(&sm_callback);
++        registered = true;
++    }
++    sm_set_io_capabilities(IO_CAPABILITY_DISPLAY_ONLY);
++    sm_set_authentication_requirements(bond ? SM_AUTHREQ_BONDING : 0);
++    display_passkey = -1;
++    last_status = -1;
++    return mp_const_none;
++}
++static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(psionic_ble_setup_obj, 0, 1, psionic_ble_setup);
++
++static mp_obj_t psionic_ble_pair(mp_obj_t conn_in) {
++    display_passkey = -1;
++    last_status = -1;
++    sm_request_pairing((hci_con_handle_t)mp_obj_get_int(conn_in));
++    return mp_const_none;
++}
++static MP_DEFINE_CONST_FUN_OBJ_1(psionic_ble_pair_obj, psionic_ble_pair);
++
++static mp_obj_t psionic_ble_encrypted(mp_obj_t conn_in) {
++    hci_connection_t *conn = hci_connection_for_handle((hci_con_handle_t)mp_obj_get_int(conn_in));
++    return mp_obj_new_bool(conn != NULL && conn->sm_connection.sm_connection_encrypted);
++}
++static MP_DEFINE_CONST_FUN_OBJ_1(psionic_ble_encrypted_obj, psionic_ble_encrypted);
++
++static mp_obj_t psionic_ble_passkey(void) {
++    int32_t p = display_passkey;
++    return p < 0 ? mp_const_none : mp_obj_new_int(p);
++}
++static MP_DEFINE_CONST_FUN_OBJ_0(psionic_ble_passkey_obj, psionic_ble_passkey);
++
++static mp_obj_t psionic_ble_result(void) {
++    int16_t s = last_status;
++    if (s < 0) {
++        return mp_const_none;
++    }
++    mp_obj_t items[2] = { MP_OBJ_NEW_SMALL_INT(s), MP_OBJ_NEW_SMALL_INT(last_reason) };
++    return mp_obj_new_tuple(2, items);
++}
++static MP_DEFINE_CONST_FUN_OBJ_0(psionic_ble_result_obj, psionic_ble_result);
++
++static const mp_rom_map_elem_t psionic_ble_globals_table[] = {
++    { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_psionic_ble) },
++    { MP_ROM_QSTR(MP_QSTR_setup), MP_ROM_PTR(&psionic_ble_setup_obj) },
++    { MP_ROM_QSTR(MP_QSTR_pair), MP_ROM_PTR(&psionic_ble_pair_obj) },
++    { MP_ROM_QSTR(MP_QSTR_encrypted), MP_ROM_PTR(&psionic_ble_encrypted_obj) },
++    { MP_ROM_QSTR(MP_QSTR_passkey), MP_ROM_PTR(&psionic_ble_passkey_obj) },
++    { MP_ROM_QSTR(MP_QSTR_result), MP_ROM_PTR(&psionic_ble_result_obj) },
++};
++static MP_DEFINE_CONST_DICT(psionic_ble_globals, psionic_ble_globals_table);
++
++const mp_obj_module_t psionic_ble_module = {
++    .base = { &mp_type_module },
++    .globals = (mp_obj_dict_t *)&psionic_ble_globals,
++};
++
++MP_REGISTER_MODULE(MP_QSTR_psionic_ble, psionic_ble_module);
++
++#endif // MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_BTSTACK

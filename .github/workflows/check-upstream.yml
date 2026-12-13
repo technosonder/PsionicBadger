@@ -61,7 +61,7 @@ jobs:
             git -C "$src" checkout -q FETCH_HEAD
             patch="$PWD/patches/$board-clamshell.patch"
             for f in $(grep '^+++ b/' "$patch" | sed 's|^+++ b/||'); do
-              [ -f "$src/$f" ] && sed -i 's/\r$//' "$src/$f"
+              if [ -f "$src/$f" ]; then sed -i 's/\r$//' "$src/$f"; fi
             done
             if errors=$(git -C "$src" apply --check "$patch" 2>&1); then
               echo "$board: patch applies"

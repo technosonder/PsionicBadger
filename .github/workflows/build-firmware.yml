@@ -77,7 +77,8 @@ jobs:
           # Some upstream files are committed with CRLF line endings; the
           # patches are LF, so normalise the files they touch first.
           for f in $(grep '^+++ b/' "$PATCH" | sed 's|^+++ b/||'); do
-            sed -i 's/\r$//' "$f"
+            # (files the patch creates don't exist yet)
+            if [ -f "$f" ]; then sed -i 's/\r$//' "$f"; fi
           done
           git apply --verbose "$PATCH"
 
